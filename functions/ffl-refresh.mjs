@@ -3,12 +3,14 @@
  *
  * Replaces the GitHub Actions data loop for $0/month:
  *  1. Computes a tiny fingerprint of the MongoDB data (latest _ids of the
- *     core collections + matches scores/states digest).
+ *     core collections + matches scores/states digest + Hall of Fame roles).
  *  2. If betball fixtures changed -> rebuilds data/betball.json and uploads
  *     it to the KV namespace (runtime source for /betball once the site
  *     reads from the reader Worker; see README).
  *  3. If core data changed (debounced: min 1h between builds, max 8/day) ->
- *     calls the Pages Deploy Hook so the site rebuilds fully fresh
+ *     calls the Pages Deploy Hook so the site rebuilds fully fresh. A change
+ *     that has to wait (or whose hook call fails) stays pending until a later
+ *     run fires it
  *     (export-all + all generators run in the Pages build via build:pages).
  *
  * Heavy jobs (match details, ideal7, boards, export-all) intentionally stay
@@ -31,8 +33,6 @@ const FINGERPRINT_COLLECTIONS = [
   "goals",
   "eloplayers",
   "competitions",
-  "profilerolepoints",
-  "betballslips",
 ];
 const DEFAULT_HOOK_MIN_INTERVAL_MS = 3600000;
 const DEFAULT_HOOK_MAX_PER_DAY = 8;
@@ -236,6 +236,30 @@ async function latestId(db, collection) {
   return docs.length ? oid(docs[0]._id) : "";
 }
 
+// Everything the Hall of Fame ranking is built from: points per role, and which
+// players hold a scoring role (given by hand, or synced from Discord at login).
+// These documents are edited in place, so their latest _id does not change.
+async function hallOfFameDigest(db) {
+  const pointRows = await db.collection("profilerolepoints").find({}, { projection: { roleId: 1, points: 1 } }).toArray();
+  const scoring = pointRows.filter((r) => r.roleId && Number(r.points) > 0);
+  const roleIds = scoring.map((r) => r.roleId);
+  const holders = async (collection) => {
+    if (!roleIds.length) return [];
+    // Filtered in the database so only scoring role ids travel, not whole users.
+    const rows = await db.collection(collection).aggregate([
+      { $match: { playerId: { $ne: null }, $or: [{ "roles.id": { $in: roleIds } }, { roles: { $in: roleIds } }] } },
+      { $project: { _id: 0, playerId: 1, roles: { $filter: {
+        input: { $map: { input: "$roles", as: "r", in: { $ifNull: ["$$r.id", "$$r"] } } },
+        as: "id",
+        cond: { $in: ["$$id", roleIds] },
+      } } } },
+    ]).toArray();
+    return rows.map((r) => `${oid(r.playerId)}:${[...new Set(r.roles)].sort().join(",")}`).sort();
+  };
+  const [manual, users] = [await holders("playermanualroles"), await holders("users")];
+  return fnv1a(JSON.stringify([scoring.map((r) => `${r.roleId}:${Number(r.points)}`).sort(), manual, users]));
+}
+
 async function resolveTierlistsCollection(db) {
   const names = (await db.listCollections().toArray()).map((c) => c.name);
   if (names.includes("tierlists")) return "tierlists";
@@ -311,7 +335,8 @@ async function runRefresh({ db, storeGetJson, storePutJson, postHook, hookCfg = 
   latestIds.tierlists = await latestId(db, await resolveTierlistsCollection(db));
   const scoresDigest = fnv1a(matches.map((m) => `${oid(m._id)}:${m.score_team1 ?? ""}:${m.score_team2 ?? ""}`).sort().join("|"));
   const statesDigest = fnv1a(matchStates.map((s) => `${oid(s.matchId)}:${s.bettingClosedAt ? "1" : "0"}`).sort().join("|"));
-  const mainFp = [...Object.values(latestIds), scoresDigest, statesDigest].join("|");
+  const hofDigest = await hallOfFameDigest(db);
+  const mainFp = [...Object.values(latestIds), scoresDigest, statesDigest, hofDigest].join("|");
 
   const minInterval = Number(hookCfg.minIntervalMs ?? DEFAULT_HOOK_MIN_INTERVAL_MS);
   const maxPerDay = Number(hookCfg.maxPerDay ?? DEFAULT_HOOK_MAX_PER_DAY);
@@ -329,7 +354,7 @@ async function runRefresh({ db, storeGetJson, storePutJson, postHook, hookCfg = 
         say(`deploy hook failed: ${String(err?.message || err).slice(0, 120)}`);
       }
     } else {
-      say("main data changed but hook debounced/capped, skipped");
+      say("main data changed but hook debounced/capped, will retry");
     }
   } else if (!prev.main) {
     say("first run: hook armed for next change");
@@ -339,7 +364,8 @@ async function runRefresh({ db, storeGetJson, storePutJson, postHook, hookCfg = 
 
   const fp = {
     betball: betballFp,
-    main: mainFp,
+    // Only move on once a build was requested, otherwise the change would be lost.
+    main: out.hookFired || !prev.main ? mainFp : prev.main,
     updatedAt: new Date(t0).toISOString(),
     lastHookAt: out.hookFired ? now : lastHookAt,
     hookDay: today,
@@ -433,4 +459,4 @@ export default async (req) => {
   }
 };
 
-export { fnv1a, buildBetballPayload, runRefresh, latestId, FINGERPRINT_COLLECTIONS };
+export { fnv1a, buildBetballPayload, runRefresh, latestId, hallOfFameDigest, FINGERPRINT_COLLECTIONS };

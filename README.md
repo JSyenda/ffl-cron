@@ -67,7 +67,7 @@ npm install   # once, for the offline tests
 node tests/test-refresh.mjs
 ```
 
-29 checks: fixtures build (mixed ObjectId/numeric ids), deterministic
+37 checks: fixtures build (mixed ObjectId/numeric ids), deterministic
 output, idempotent skip, change detection, hook gating/debounce/daily cap,
 tierlists fallback name, timeout guard.
 
