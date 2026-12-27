@@ -60,10 +60,15 @@ const latestHex = {
   eloplayers: "f10000000000000000000004",
   competitions: "f10000000000000000000005",
   profilerolepoints: "f10000000000000000000006",
-  betballslips: "f10000000000000000000007",
   tierlists: "f10000000000000000000008",
 };
-const mutable = { matches: matchesFixture(), hookCalls: 0, latest: { ...latestHex } };
+const ROLE = "role-1st-div";
+const PLAYER = new ObjectId("f20000000000000000000001");
+const mutable = {
+  matches: matchesFixture(), hookCalls: 0, hookFails: false, latest: { ...latestHex },
+  points: [{ roleId: ROLE, points: 50 }],
+  holders: { playermanualroles: [{ playerId: PLAYER, roles: [ROLE] }], users: [] },
+};
 
 function cursor(docs) {
   return { sort: () => ({ limit: () => ({ toArray: async () => docs }), toArray: async () => docs }), toArray: async () => docs };
@@ -80,9 +85,11 @@ const fakeDb = {
       if (name === "teams") return cursor(teamsFixture);
       if (name === "matches") return cursor(mutable.matches);
       if (name === "betballmatchstates") return cursor([]);
+      if (name === "profilerolepoints") return cursor(mutable.points);
       if (mutable.latest[name]) return cursor([{ _id: new ObjectId(mutable.latest[name]) }]);
       return cursor([]);
     },
+    aggregate: () => cursor(mutable.holders[name] ?? []),
   }),
 };
 
@@ -108,7 +115,10 @@ async function run({ r2, clock, hookCfg } = {}) {
     db: fakeDb,
     storeGetJson: (k) => r2.getJson(k),
     storePutJson: (k, v) => r2.putJson(k, v),
-    postHook: async () => { mutable.hookCalls += 1; },
+    postHook: async () => {
+      if (mutable.hookFails) throw new Error("hook responded 500");
+      mutable.hookCalls += 1;
+    },
     hookCfg: hookCfg ?? { minIntervalMs: 3600000, maxPerDay: 8 },
     nowMs: clock ?? (() => T0),
     log: silent,
@@ -188,7 +198,68 @@ console.log("run5: daily cap");
   check("log mentions cap", res.log.some((l) => /debounced\/capped/.test(l)), JSON.stringify(res.log));
 }
 
-console.log("run6: timeout guard");
+console.log("run6: change during debounce is fired later, once");
+{
+  const r = makeR2();
+  let now = T0;
+  const clock = () => now;
+  mutable.hookCalls = 0;
+  mutable.matches = matchesFixture();
+  await run({ r2: r, clock });
+  mutable.matches = matchesFixture([1, 0]);
+  await run({ r2: r, clock });
+  check("first change fires", mutable.hookCalls === 1, `calls=${mutable.hookCalls}`);
+  mutable.matches = matchesFixture([1, 1]);
+  for (const min of [5, 10, 55]) { now = T0 + min * 60000; await run({ r2: r, clock }); }
+  check("held during debounce", mutable.hookCalls === 1, `calls=${mutable.hookCalls}`);
+  now = T0 + 60 * 60000;
+  await run({ r2: r, clock });
+  check("fires when the hour is up", mutable.hookCalls === 2, `calls=${mutable.hookCalls}`);
+  now = T0 + 180 * 60000;
+  await run({ r2: r, clock });
+  check("does not fire again", mutable.hookCalls === 2, `calls=${mutable.hookCalls}`);
+}
+
+console.log("run7: failed hook and daily cap keep the change pending");
+{
+  const r = makeR2();
+  const hookCfg = { minIntervalMs: 0, maxPerDay: 1 };
+  mutable.hookCalls = 0;
+  mutable.matches = matchesFixture();
+  await run({ r2: r, hookCfg });
+  mutable.matches = matchesFixture([4, 0]);
+  mutable.hookFails = true;
+  await run({ r2: r, hookCfg });
+  mutable.hookFails = false;
+  await run({ r2: r, hookCfg });
+  check("failed hook is retried", mutable.hookCalls === 1, `calls=${mutable.hookCalls}`);
+  mutable.matches = matchesFixture([4, 4]);
+  await run({ r2: r, hookCfg });
+  check("capped today", mutable.hookCalls === 1, `calls=${mutable.hookCalls}`);
+  await run({ r2: r, hookCfg, clock: () => T0 + DAY });
+  check("fires the next day", mutable.hookCalls === 2, `calls=${mutable.hookCalls}`);
+}
+
+console.log("run8: Hall of Fame edits");
+{
+  const r = makeR2();
+  const hookCfg = { minIntervalMs: 0, maxPerDay: 99 };
+  mutable.hookCalls = 0;
+  await run({ r2: r, hookCfg });
+  const expectFire = async (name, edit) => {
+    const before = mutable.hookCalls;
+    edit();
+    await run({ r2: r, hookCfg });
+    await run({ r2: r, hookCfg });
+    check(name, mutable.hookCalls === before + 1, `calls=${mutable.hookCalls - before}`);
+  };
+  await expectFire("points edited", () => { mutable.points = [{ roleId: ROLE, points: 40 }]; });
+  await expectFire("role removed by hand", () => { mutable.holders.playermanualroles = []; });
+  await expectFire("role given by hand", () => { mutable.holders.playermanualroles = [{ playerId: PLAYER, roles: [ROLE] }]; });
+  await expectFire("role arrives from Discord", () => { mutable.holders.users = [{ playerId: PLAYER, roles: [ROLE] }]; });
+}
+
+console.log("run9: timeout guard");
 {
   let t = T0;
   const res = await run({ r2, clock: () => (t += 30000) });
