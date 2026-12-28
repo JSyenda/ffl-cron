@@ -12,12 +12,16 @@
  *                          (falls back to CF_API_TOKEN if that token has it)
  *   CF_WA_SITE_TAG         Optional: Web Analytics site tag
  *                          (default: futsalfusionleague.pages.dev)
+ *   GW_SECRET              Shared secret to read the server-side pageview
+ *                          counter (/api/stats/daily). STATS_SECRET overrides it.
+ *   STATS_URL              Optional: override the counter endpoint URL.
  */
 export const config = { schedule: "0 8 * * *" }; // UTC: 09:00 Spain (winter) / 10:00 (summer)
 
 const GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql";
 export const DEFAULT_SITE_TAG = "3946cc5b1a42425aa99006e584783cf6";
 export const SITE_HOST = "futsalfusionleague.pages.dev";
+export const DEFAULT_STATS_URL = `https://${SITE_HOST}/api/stats/daily`;
 const DAY_MS = 86400000;
 const HEX32 = /^[a-f0-9]{32}$/i;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -139,10 +143,11 @@ function deltaText(stats) {
   return `${pct > 0 ? "▲" : "▼"} ${Math.abs(pct)} % vs día anterior`;
 }
 
-export function buildStatsEmbed(stats, { day, host = SITE_HOST } = {}) {
+export function buildStatsEmbed(stats, { day, host = SITE_HOST, serverPageviews = null } = {}) {
   const dateLabel = day ? formatDateEs(day) : "";
-  const hasData = stats.day.pageviews > 0 || stats.day.visits > 0;
-  if (!hasData) {
+  const hasRum = stats.day.pageviews > 0 || stats.day.visits > 0;
+  const hasServer = typeof serverPageviews === "number" && serverPageviews > 0;
+  if (!hasRum && !hasServer) {
     return {
       title: "📊 FFL · Resumen de ayer",
       description:
@@ -154,6 +159,12 @@ export function buildStatsEmbed(stats, { day, host = SITE_HOST } = {}) {
     };
   }
   const perVisit = stats.day.visits > 0 ? (stats.day.pageviews / stats.day.visits).toFixed(1).replace(".", ",") : "—";
+  const serverKnown = typeof serverPageviews === "number";
+  const blocked = serverKnown ? Math.max(0, serverPageviews - stats.day.pageviews) : 0;
+  const blockedPct = serverKnown && serverPageviews > 0 ? Math.round((blocked / serverPageviews) * 100) : 0;
+  const adblockValue = serverKnown
+    ? `**${blockedPct} %**\n${formatInt(serverPageviews)} págs. en servidor`
+    : "**—**\ncontador servidor no disponible";
   const pages = stats.pages
     .filter((p) => p.key)
     .slice(0, 5)
@@ -171,16 +182,17 @@ export function buildStatsEmbed(stats, { day, host = SITE_HOST } = {}) {
     .join("\n");
   return {
     title: "📊 FFL · Tráfico de ayer",
-    description: `**${dateLabel}** · datos de Cloudflare Web Analytics`,
+    description: `**${dateLabel}** · Web Analytics (sin adblock) + contador en servidor`,
     color: 0x14b8a6,
     fields: [
       { name: "👥 Visitas", value: `**${formatInt(stats.day.visits)}**\n${deltaText(stats)}`, inline: true },
-      { name: "📄 Páginas vistas", value: `**${formatInt(stats.day.pageviews)}**\n${perVisit} por visita`, inline: true },
+      { name: "📄 Páginas vistas", value: `**${formatInt(stats.day.pageviews)}**\n${perVisit} por visita · sin adblock`, inline: true },
+      { name: "🛡️ Adblock (est.)", value: adblockValue, inline: true },
       { name: "🔗 Páginas más vistas", value: pages || "—", inline: false },
       { name: "🌍 Países", value: countries || "—", inline: true },
       { name: "↗️ Referencias", value: referrers || "Directo / sin referencia", inline: true },
     ],
-    footer: { text: `Cloudflare Web Analytics · ${host}` },
+    footer: { text: `Cloudflare Web Analytics + contador servidor · ${host}` },
   };
 }
 
@@ -216,6 +228,35 @@ export async function postToDiscord(webhookUrl, payload, fetchImpl = fetch) {
   return res.status;
 }
 
+async function fetchServerPageviews({ env, day, fetchImpl = fetch, log = () => {} }) {
+  const secret = String(env.STATS_SECRET || env.GW_SECRET || "").trim();
+  if (!secret) {
+    log("ffl-stats: no GW_SECRET/STATS_SECRET, server count skipped");
+    return null;
+  }
+  let url;
+  try {
+    url = new URL(String(env.STATS_URL || DEFAULT_STATS_URL).trim());
+    url.searchParams.set("day", day);
+  } catch {
+    log("ffl-stats: invalid STATS_URL, server count skipped");
+    return null;
+  }
+  try {
+    const res = await fetchImpl(url.toString(), { headers: { Authorization: `Bearer ${secret}` } });
+    if (!res.ok) {
+      log(`ffl-stats: server count HTTP ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    const n = Number(data?.pageviews);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  } catch (err) {
+    log(`ffl-stats: server count failed: ${String(err?.message || err).slice(0, 120)}`);
+    return null;
+  }
+}
+
 export async function runStats({ env, nowMs = Date.now(), fetchImpl = fetch, log = () => {} }) {
   const webhook = String(env.DISCORD_STATS_WEBHOOK || "").trim();
   const accountId = String(env.CF_ACCOUNT_ID || "").trim();
@@ -236,14 +277,18 @@ export async function runStats({ env, nowMs = Date.now(), fetchImpl = fetch, log
     throw new Error(`Cloudflare GraphQL HTTP ${res.status}: ${text.slice(0, 200)}`);
   }
   const stats = parseStatsResponse(await res.json());
-  const embed = buildStatsEmbed(stats, { day, host: SITE_HOST });
+  const serverPageviews = await fetchServerPageviews({ env, day, fetchImpl, log });
+  const embed = buildStatsEmbed(stats, { day, host: SITE_HOST, serverPageviews });
   const discordStatus = await postToDiscord(webhook, buildDiscordPayload(embed), fetchImpl);
-  log(`ffl-stats ${day}: visits=${stats.day.visits} pageviews=${stats.day.pageviews} discord=${discordStatus}`);
+  log(
+    `ffl-stats ${day}: visits=${stats.day.visits} pageviews=${stats.day.pageviews} server=${serverPageviews ?? "n/a"} discord=${discordStatus}`
+  );
   return {
     ok: true,
     date: day,
     visits: stats.day.visits,
     pageviews: stats.day.pageviews,
+    serverPageviews,
     prevVisits: stats.prev.visits,
     discordStatus,
   };

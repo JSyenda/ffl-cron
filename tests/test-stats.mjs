@@ -4,7 +4,7 @@
  */
 import {
   statsDates, buildStatsQuery, parseStatsResponse, buildStatsEmbed, buildDiscordPayload,
-  runStats, formatDateEs, flagEmoji, formatInt, DEFAULT_SITE_TAG,
+  runStats, formatDateEs, flagEmoji, formatInt, DEFAULT_SITE_TAG, DEFAULT_STATS_URL,
 } from "../functions/ffl-stats.mjs";
 
 let failures = 0;
@@ -61,6 +61,7 @@ const sample = {
     ],
   }] } },
 };
+const emptyStats = parseStatsResponse({ data: { viewer: { accounts: [{}] } } });
 
 console.log("parse");
 {
@@ -72,31 +73,40 @@ console.log("parse");
   let threw = false;
   try { parseStatsResponse({ errors: [{ message: "boom" }] }); } catch (e) { threw = /boom/.test(e.message); }
   check("throws on GraphQL errors", threw);
-  const empty = parseStatsResponse({ data: { viewer: { accounts: [{}] } } });
-  check("missing rows -> zeros", empty.day.visits === 0 && empty.day.pageviews === 0 && empty.pages.length === 0);
+  check("missing rows -> zeros", emptyStats.day.visits === 0 && emptyStats.day.pageviews === 0 && emptyStats.pages.length === 0);
 }
 
 console.log("embed");
 {
   const s = parseStatsResponse(sample);
-  const e = buildStatsEmbed(s, { day: "2026-12-28" });
+  const e = buildStatsEmbed(s, { day: "2026-12-28", serverPageviews: 160 });
   check("title", /Tráfico de ayer/.test(e.title));
   check("visits field + delta", e.fields[0].value.includes("50") && e.fields[0].value.includes("▲ 25 %"), e.fields[0].value);
-  check("pageviews field + per visit", e.fields[1].value.includes("120") && e.fields[1].value.includes("2,4 por visita"), e.fields[1].value);
-  check("pages field", e.fields[2].value.includes("/") && e.fields[2].value.includes("40") && e.fields[2].value.includes("/matches/all"));
-  check("countries field with flag", e.fields[3].value.includes("🇪🇸 ES") && e.fields[3].value.includes("30"), e.fields[3].value);
-  check("referrers exclude empty", e.fields[4].value.includes("discord.com") && !e.fields[4].value.includes("•  —"), e.fields[4].value);
+  check("pageviews field + per visit + sin adblock", e.fields[1].value.includes("120") && e.fields[1].value.includes("2,4 por visita") && e.fields[1].value.includes("sin adblock"), e.fields[1].value);
+  check("adblock field pct + server total", e.fields[2].name === "🛡️ Adblock (est.)" && e.fields[2].value.includes("25 %") && e.fields[2].value.includes("160 págs. en servidor"), e.fields[2].value);
+  check("pages field", e.fields[3].value.includes("/") && e.fields[3].value.includes("40") && e.fields[3].value.includes("/matches/all"), e.fields[3].value);
+  check("countries field with flag", e.fields[4].value.includes("🇪🇸 ES") && e.fields[4].value.includes("30"), e.fields[4].value);
+  check("referrers exclude empty", e.fields[5].value.includes("discord.com") && !e.fields[5].value.includes("•  —"), e.fields[5].value);
+  check("embed has 6 fields", e.fields.length === 6);
+
+  const eNoServer = buildStatsEmbed(s, { day: "2026-12-28" });
+  check("no server count -> dash", eNoServer.fields[2].value.includes("—") && eNoServer.fields[2].value.includes("no disponible"), eNoServer.fields[2].value);
+
+  const eServerOnly = buildStatsEmbed(emptyStats, { day: "2026-12-28", serverPageviews: 9 });
+  check("server-only day still renders", Array.isArray(eServerOnly.fields) && eServerOnly.fields[2].value.includes("100 %") && eServerOnly.fields[2].value.includes("9 págs. en servidor"), JSON.stringify(eServerOnly.fields?.[2]));
+  check("server >= rum never negative", buildStatsEmbed(s, { day: "2026-12-28", serverPageviews: 100 }).fields[2].value.includes("**0 %**"));
 
   const noRef = parseStatsResponse({ data: { viewer: { accounts: [{
     day: [{ count: 5, sum: { visits: 3 } }], prev: [], pages: [], countries: [],
     referrers: [{ count: 5, sum: { visits: 3 }, dimensions: { refererHost: "futsalfusionleague.pages.dev" } }],
   }] } } });
   const e3 = buildStatsEmbed(noRef, { day: "2026-12-28" });
-  check("self referrer hidden -> directo", e3.fields[4].value === "Directo / sin referencia", e3.fields[4].value);
+  check("self referrer hidden -> directo", e3.fields[5].value === "Directo / sin referencia", e3.fields[5].value);
   check("no prev data delta", e3.fields[0].value.includes("sin datos del día anterior"), e3.fields[0].value);
 
-  const e4 = buildStatsEmbed(parseStatsResponse({ data: { viewer: { accounts: [{}] } } }), { day: "2026-12-28" });
+  const e4 = buildStatsEmbed(emptyStats, { day: "2026-12-28" });
   check("no data message", /Sin datos/.test(e4.description) && !e4.fields);
+  check("no data when server is 0 too", !buildStatsEmbed(emptyStats, { day: "2026-12-28", serverPageviews: 0 }).fields);
 
   const payload = buildDiscordPayload(e);
   check("payload shape", payload.username === "FFL Stats" && payload.embeds.length === 1 && payload.allowed_mentions.parse.length === 0);
@@ -104,27 +114,69 @@ console.log("embed");
 
 console.log("runStats (fake fetch)");
 {
-  const calls = [];
-  const fetchImpl = async (url, opts) => {
-    calls.push({ url: String(url), opts });
-    if (String(url).includes("graphql")) return new Response(JSON.stringify(sample), { status: 200, headers: { "Content-Type": "application/json" } });
-    return new Response(null, { status: 204 });
+  const mkFetch = (overrides = {}) => {
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      const u = String(url);
+      calls.push({ url: u, opts });
+      if (u.includes("graphql")) {
+        if (overrides.graphql) return overrides.graphql();
+        return new Response(JSON.stringify(sample), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("/api/stats/daily")) {
+        if (overrides.stats) return overrides.stats(u);
+        return new Response(JSON.stringify({ day: "2026-12-28", pageviews: 160 }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("discord.com")) return new Response(null, { status: 204 });
+      return new Response("not found", { status: 404 });
+    };
+    return { calls, fetchImpl };
   };
-  const logs = [];
-  const res = await runStats({
-    env: { DISCORD_STATS_WEBHOOK: WEBHOOK, CF_ACCOUNT_ID: ACC, CF_ANALYTICS_TOKEN: "tok", CF_WA_SITE_TAG: TAG },
-    nowMs: Date.UTC(2026, 11, 29, 8), fetchImpl, log: (m) => logs.push(m),
-  });
-  check("ok result", res.ok === true && res.date === "2026-12-28" && res.visits === 50 && res.pageviews === 120 && res.discordStatus === 204, JSON.stringify(res));
-  check("graphql call auth", calls[0].url.includes("graphql") && calls[0].opts.headers.Authorization === "Bearer tok" && calls[0].opts.body.includes(TAG));
-  check("discord call wait=true", calls[1].url.startsWith("https://discord.com/api/webhooks/123456789/abcdef") && calls[1].url.includes("wait=true"), calls[1].url);
-  const sent = JSON.parse(calls[1].opts.body);
-  check("discord payload embed", sent.embeds[0].fields.length === 5);
-  check("log line", logs.length === 1 && /visits=50 pageviews=120/.test(logs[0]), JSON.stringify(logs));
 
-  calls.length = 0;
-  const res2 = await runStats({ env: { DISCORD_STATS_WEBHOOK: WEBHOOK, CF_ACCOUNT_ID: ACC, CF_API_TOKEN: "kvtok" }, nowMs: Date.UTC(2026, 11, 29, 8), fetchImpl });
-  check("falls back to CF_API_TOKEN + default site tag", res2.ok && calls[0].opts.headers.Authorization === "Bearer kvtok" && calls[0].opts.body.includes(DEFAULT_SITE_TAG));
+  const baseEnv = { DISCORD_STATS_WEBHOOK: WEBHOOK, CF_ACCOUNT_ID: ACC, CF_ANALYTICS_TOKEN: "tok", CF_WA_SITE_TAG: TAG, GW_SECRET: "gwsecret" };
+
+  const { calls, fetchImpl } = mkFetch();
+  const logs = [];
+  const res = await runStats({ env: baseEnv, nowMs: Date.UTC(2026, 11, 29, 8), fetchImpl, log: (m) => logs.push(m) });
+  check("ok result incl. server count", res.ok === true && res.date === "2026-12-28" && res.visits === 50 && res.pageviews === 120 && res.serverPageviews === 160 && res.discordStatus === 204, JSON.stringify(res));
+  check("three calls: graphql, stats, discord", calls.length === 3, String(calls.length));
+  check("graphql call auth", calls[0].url.includes("graphql") && calls[0].opts.headers.Authorization === "Bearer tok" && calls[0].opts.body.includes(TAG));
+  check("stats call url + auth", calls[1].url.startsWith(DEFAULT_STATS_URL) && calls[1].url.includes("day=2026-12-28") && calls[1].opts.headers.Authorization === "Bearer gwsecret", calls[1].url + " | " + JSON.stringify(calls[1].opts.headers));
+  check("discord call wait=true", calls[2].url.startsWith("https://discord.com/api/webhooks/123456789/abcdef") && calls[2].url.includes("wait=true"), calls[2].url);
+  const sent = JSON.parse(calls[2].opts.body);
+  check("discord payload embed with 6 fields", sent.embeds[0].fields.length === 6 && sent.embeds[0].fields[2].value.includes("25 %"));
+  check("log line includes server", logs.length === 1 && /visits=50 pageviews=120 server=160/.test(logs[0]), JSON.stringify(logs));
+
+  // fallback to CF_API_TOKEN + no GW_SECRET -> server count skipped
+  {
+    const t = mkFetch();
+    const res2 = await runStats({ env: { DISCORD_STATS_WEBHOOK: WEBHOOK, CF_ACCOUNT_ID: ACC, CF_API_TOKEN: "kvtok" }, nowMs: Date.UTC(2026, 11, 29, 8), fetchImpl: t.fetchImpl });
+    check("falls back to CF_API_TOKEN + default site tag", res2.ok && t.calls[0].opts.headers.Authorization === "Bearer kvtok" && t.calls[0].opts.body.includes(DEFAULT_SITE_TAG));
+    check("no secret -> skips server call", t.calls.length === 2 && res2.serverPageviews === null, String(t.calls.length));
+    const sent2 = JSON.parse(t.calls[1].opts.body);
+    check("no secret -> adblock dash in embed", sent2.embeds[0].fields[2].value.includes("—"));
+  }
+
+  // STATS_SECRET overrides GW_SECRET, STATS_URL overrides endpoint
+  {
+    const t = mkFetch();
+    const res3 = await runStats({
+      env: { ...baseEnv, STATS_SECRET: "statsec", STATS_URL: "https://stats.example.test/daily" },
+      nowMs: Date.UTC(2026, 11, 29, 8), fetchImpl: t.fetchImpl,
+    });
+    check("STATS_SECRET/STATS_URL overrides", res3.ok && t.calls[1].url.startsWith("https://stats.example.test/daily?day=2026-12-28") && t.calls[1].opts.headers.Authorization === "Bearer statsec", t.calls[1].url + " | " + t.calls[1].opts.headers.Authorization);
+  }
+
+  // stats endpoint failure -> summary still sent without server count
+  {
+    const t = mkFetch({ stats: () => new Response("no auth", { status: 401 }) });
+    const log2 = [];
+    const res4 = await runStats({ env: baseEnv, nowMs: Date.UTC(2026, 11, 29, 8), fetchImpl: t.fetchImpl, log: (m) => log2.push(m) });
+    check("server count HTTP error tolerated", res4.ok && res4.serverPageviews === null && res4.discordStatus === 204, JSON.stringify(res4));
+    check("server count error logged", log2.some((m) => /server count HTTP 401/.test(m)), JSON.stringify(log2));
+    const sent4 = JSON.parse(t.calls[2].opts.body);
+    check("server error -> adblock dash", sent4.embeds[0].fields[2].value.includes("—"));
+  }
 
   let threw = "";
   try { await runStats({ env: { CF_ACCOUNT_ID: ACC, CF_ANALYTICS_TOKEN: "tok" }, fetchImpl }); } catch (e) { threw = e.message; }

@@ -68,6 +68,16 @@ for `futsalfusionleague.pages.dev` and posts a summary embed to a Discord
 channel: visits and pageviews for yesterday (vs the day before), top pages,
 countries and referrers.
 
+It also shows the **server-side page view counter** from the site
+(`/api/stats/daily`, D1 database `ffl-pageviews` with binding `PAGEVIEWS`,
+written by `ffl-full/functions/_middleware.ts` on every HTML request). That
+counter runs on the server, so it includes visitors whose adblocker blocks
+the Web Analytics beacon. The embed shows Web Analytics pageviews ("sin
+adblock"), the server total and the estimated adblock share
+(`servidor − Web Analytics`). The endpoint is protected with the
+`GW_SECRET` already shared by both projects; optional `STATS_SECRET`
+overrides it and `STATS_URL` overrides the endpoint.
+
 Prerequisite: Web Analytics enabled on the Pages project
 `futsalfusionleague` (Workers & Pages → project → Metrics → Enable under
 Web Analytics). Cloudflare injects the beacon on the **next deployment** of
@@ -102,9 +112,11 @@ node tests/test-stats.mjs
 - `test-refresh.mjs`: 29 checks — fixtures build (mixed ObjectId/numeric
   ids), deterministic output, idempotent skip, change detection, hook
   gating/debounce/daily cap, tierlists fallback name, timeout guard.
-- `test-stats.mjs`: 38 checks — UTC dates, GraphQL query building and input
-  validation, response parsing, Discord embed formatting, `runStats` with a
-  fake fetch (auth, webhook validation, error handling).
+- `test-stats.mjs`: 52 checks — UTC dates, GraphQL query building and input
+  validation, response parsing, Discord embed formatting (incl. server
+  counter / adblock share), `runStats` with a fake fetch (three calls: Cloudflare
+  GraphQL, server counter endpoint, Discord webhook; auth, fallbacks, webhook
+  validation, error handling).
 
 ## Notes
 - Atlas needs NO changes (no Data API — it was sunset by MongoDB in 2025;
