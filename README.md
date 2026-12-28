@@ -60,16 +60,51 @@ Functions → `ffl-refresh` → **Run now** → check **Logs**, then read
 `<reader-worker-url>/data/betball.json` in a browser: it must show the
 fixtures JSON. The next scheduled ticks only rewrite it when data changed.
 
+## Daily traffic report in Discord (`ffl-stats`)
+
+`functions/ffl-stats.mjs` is a second Netlify scheduled function (daily at
+08:00 UTC = 09:00 Spain in winter) that reads **Cloudflare Web Analytics**
+for `futsalfusionleague.pages.dev` and posts a summary embed to a Discord
+channel: visits and pageviews for yesterday (vs the day before), top pages,
+countries and referrers.
+
+Prerequisite: Web Analytics enabled on the Pages project
+`futsalfusionleague` (Workers & Pages → project → Metrics → Enable under
+Web Analytics). Cloudflare injects the beacon on the **next deployment** of
+the site; until then there is no data and the message says so.
+
+### Setup
+1. Discord: open the target channel → **Edit Channel → Integrations →
+   Webhooks → New Webhook** (or Server Settings → Integrations → Webhooks),
+   name it (e.g. `FFL Stats`), **Copy Webhook URL**. Treat the URL as a
+   secret (anyone with it can post in that channel).
+2. Netlify (site `ffl-cron`) → **Site configuration → Environment variables**:
+   - `DISCORD_STATS_WEBHOOK` — the Discord webhook URL (required).
+   - `CF_ANALYTICS_TOKEN` — Cloudflare API token with
+     **Account → Account Analytics → Read** (create a new token, or add that
+     permission to the existing one). If omitted, the function falls back to
+     `CF_API_TOKEN` (the KV token may not have analytics permission).
+   - `CF_ACCOUNT_ID` (already set) and optionally `CF_WA_SITE_TAG`
+     (defaults to the `futsalfusionleague.pages.dev` Web Analytics tag).
+3. Deploy `ffl-cron` (push to `main` or trigger a deploy) so the new
+   function and env vars are loaded.
+4. Verify: Netlify → **Functions → `ffl-stats` → Run now** → check **Logs**
+   and the Discord channel. The next runs happen daily at 08:00 UTC.
+
 ## Offline tests (no credentials)
 
 ```bash
 npm install   # once, for the offline tests
 node tests/test-refresh.mjs
+node tests/test-stats.mjs
 ```
 
-29 checks: fixtures build (mixed ObjectId/numeric ids), deterministic
-output, idempotent skip, change detection, hook gating/debounce/daily cap,
-tierlists fallback name, timeout guard.
+- `test-refresh.mjs`: 29 checks — fixtures build (mixed ObjectId/numeric
+  ids), deterministic output, idempotent skip, change detection, hook
+  gating/debounce/daily cap, tierlists fallback name, timeout guard.
+- `test-stats.mjs`: 38 checks — UTC dates, GraphQL query building and input
+  validation, response parsing, Discord embed formatting, `runStats` with a
+  fake fetch (auth, webhook validation, error handling).
 
 ## Notes
 - Atlas needs NO changes (no Data API — it was sunset by MongoDB in 2025;
