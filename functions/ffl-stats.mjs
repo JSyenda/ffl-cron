@@ -216,10 +216,7 @@ export function buildStatsEmbed(stats, { day, host = SITE_HOST, serverPageviews 
 
   return {
     title: "📊 Visitas de la web · ayer",
-    description:
-      `**${dateLabel}**\n` +
-      "Un resumen fácil: el **total** son todas las páginas que se abrieron (lo cuenta nuestro servidor). " +
-      "**Sin bloqueador** son las que ve Cloudflare, que solo detecta a quien no usa bloqueador de anuncios.",
+    description: `**${dateLabel}**`,
     color: 0x14b8a6,
     fields: [
       { name: "👀 Páginas vistas en total", value: totalValue, inline: true },

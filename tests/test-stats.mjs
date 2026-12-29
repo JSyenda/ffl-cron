@@ -84,7 +84,7 @@ console.log("embed");
   const s = parseStatsResponse(sample);
   const e = buildStatsEmbed(s, { day: "2026-12-28", serverPageviews: 160, prevServerPageviews: 100 });
   check("title", /Visitas de la web/.test(e.title));
-  check("description explains total vs sin bloqueador", e.description.includes("total") && e.description.includes("Sin bloqueador"), e.description);
+  check("description is just the date", e.description === "**lunes, 28 de diciembre de 2026**", e.description);
   check("embed has 6 fields", e.fields.length === 6);
   check("total field + delta + source", e.fields[0].name.includes("Páginas vistas en total") && e.fields[0].value.includes("160") && e.fields[0].value.includes("▲ 60 % más que el día anterior") && e.fields[0].value.includes("Contador del servidor"), e.fields[0].value);
   check("sin bloqueador field", e.fields[1].name.includes("Sin bloqueador") && e.fields[1].value.includes("120") && e.fields[1].value.includes("Cloudflare solo ve a estos"), e.fields[1].value);
