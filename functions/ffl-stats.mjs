@@ -1,9 +1,11 @@
 /**
  * FFL stats - Netlify Scheduled Function (free tier), runs once a day.
  *
- * Sends a daily Discord summary of the traffic measured by Cloudflare Web
- * Analytics: visits, pageviews, top pages, countries and referrers for
- * yesterday, compared with the day before.
+ * Sends a simple daily Discord summary of the website traffic:
+ *  - total page views counted on the server (includes adblock users)
+ *  - page views seen by Cloudflare Web Analytics (only visitors without adblock)
+ *  - estimated page views from visitors with an adblocker
+ *  - top pages, countries and referrers
  *
  * Env vars (Netlify site settings, browser UI only):
  *   DISCORD_STATS_WEBHOOK  Discord channel webhook URL (required)
@@ -32,6 +34,13 @@ const MONTHS_ES = [
   "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
 ];
 const WEEKDAYS_ES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+
+let regionNames = null;
+try {
+  regionNames = new Intl.DisplayNames(["es"], { type: "region" });
+} catch {
+  regionNames = null;
+}
 
 function isoDateUtc(ms) {
   return new Date(ms).toISOString().slice(0, 10);
@@ -124,6 +133,18 @@ export function flagEmoji(code) {
   return String.fromCodePoint(0x1f1e6 + c.charCodeAt(0) - 65, 0x1f1e6 + c.charCodeAt(1) - 65);
 }
 
+export function countryLabel(code) {
+  const c = String(code || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(c) || c === "XX" || c === "ZZ") return c || "—";
+  try {
+    const name = regionNames?.of(c);
+    if (name && name !== c) return name;
+  } catch {
+    // fall through to the code
+  }
+  return c;
+}
+
 export function formatInt(n) {
   const v = Math.round(Number(n) || 0);
   return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
@@ -134,37 +155,39 @@ function truncate(str, max) {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
-function deltaText(stats) {
-  const prev = stats.prev.visits > 0 ? stats.prev.visits : stats.prev.pageviews;
-  const cur = stats.prev.visits > 0 ? stats.day.visits : stats.day.pageviews;
-  if (!prev) return "sin datos del día anterior";
-  const pct = Math.round(((cur - prev) / prev) * 100);
-  if (pct === 0) return "igual que el día anterior";
-  return `${pct > 0 ? "▲" : "▼"} ${Math.abs(pct)} % vs día anterior`;
+function deltaText(current, previous) {
+  if (!Number.isFinite(previous) || previous <= 0) return "Sin datos del día anterior";
+  const pct = Math.round(((current - previous) / previous) * 100);
+  if (pct === 0) return "Igual que el día anterior";
+  return pct > 0
+    ? `▲ ${pct} % más que el día anterior`
+    : `▼ ${Math.abs(pct)} % menos que el día anterior`;
 }
 
-export function buildStatsEmbed(stats, { day, host = SITE_HOST, serverPageviews = null } = {}) {
+export function buildStatsEmbed(stats, { day, host = SITE_HOST, serverPageviews = null, prevServerPageviews = null } = {}) {
   const dateLabel = day ? formatDateEs(day) : "";
-  const hasRum = stats.day.pageviews > 0 || stats.day.visits > 0;
-  const hasServer = typeof serverPageviews === "number" && serverPageviews > 0;
-  if (!hasRum && !hasServer) {
+  const rum = stats.day;
+  const serverKnown = typeof serverPageviews === "number";
+  const prevServerKnown = typeof prevServerPageviews === "number";
+
+  const total = serverKnown ? serverPageviews : rum.pageviews;
+  const withoutAdblock = serverKnown ? Math.max(0, Math.min(rum.pageviews, total)) : rum.pageviews;
+  const withAdblock = serverKnown ? Math.max(0, total - withoutAdblock) : null;
+  const withAdblockPct = serverKnown && total > 0 ? Math.round(((withAdblock ?? 0) / total) * 100) : 0;
+  const previousTotal = prevServerKnown ? prevServerPageviews : stats.prev.pageviews;
+  const hasData = total > 0 || rum.visits > 0;
+
+  if (!hasData) {
     return {
-      title: "📊 FFL · Resumen de ayer",
+      title: "📊 Visitas de la web · ayer",
       description:
         `**${dateLabel}**\n` +
-        "Sin datos de analítica todavía. Si acabas de activar Cloudflare Web Analytics, " +
-        "el beacon se inyecta en el siguiente deploy de la web; hasta entonces no hay visitas que contar.",
+        "Ayer no hay visitas registradas. Si la web acaba de empezar a medir, aparecerán en el próximo resumen.",
       color: 0x14b8a6,
-      footer: { text: `Cloudflare Web Analytics · ${host}` },
+      footer: { text: "Futsal Fusion League · resumen diario de la web" },
     };
   }
-  const perVisit = stats.day.visits > 0 ? (stats.day.pageviews / stats.day.visits).toFixed(1).replace(".", ",") : "—";
-  const serverKnown = typeof serverPageviews === "number";
-  const blocked = serverKnown ? Math.max(0, serverPageviews - stats.day.pageviews) : 0;
-  const blockedPct = serverKnown && serverPageviews > 0 ? Math.round((blocked / serverPageviews) * 100) : 0;
-  const adblockValue = serverKnown
-    ? `**${blockedPct} %**\n${formatInt(serverPageviews)} págs. en servidor`
-    : "**—**\ncontador servidor no disponible";
+
   const pages = stats.pages
     .filter((p) => p.key)
     .slice(0, 5)
@@ -173,26 +196,40 @@ export function buildStatsEmbed(stats, { day, host = SITE_HOST, serverPageviews 
   const countries = stats.countries
     .filter((c) => c.key)
     .slice(0, 5)
-    .map((c) => `${flagEmoji(c.key)} ${c.key} — ${formatInt(c.visits || c.pageviews)} visitas`)
+    .map((c) => `${flagEmoji(c.key)} ${countryLabel(c.key)} — ${formatInt(c.visits || c.pageviews)}`)
     .join("\n");
   const referrers = stats.referrers
     .filter((r) => r.key && r.key.toLowerCase() !== host.toLowerCase())
     .slice(0, 4)
-    .map((r) => `• ${truncate(r.key, 40)} — ${formatInt(r.visits || r.pageviews)} visitas`)
+    .map((r) => `• ${truncate(r.key, 40)} — ${formatInt(r.visits || r.pageviews)}`)
     .join("\n");
+
+  const totalValue = serverKnown
+    ? `**${formatInt(total)}**\n${deltaText(total, previousTotal)}\nContador del servidor`
+    : `**${formatInt(total)}**\n${deltaText(total, previousTotal)}\nSolo Cloudflare (servidor no disponible)`;
+  const withoutValue = `**${formatInt(withoutAdblock)}**\n${
+    serverKnown ? "Cloudflare solo ve a estos" : "Detectadas por Cloudflare"
+  }`;
+  const withValue = serverKnown
+    ? `**${formatInt(withAdblock ?? 0)}**\n${withAdblockPct} % del total\nDiferencia entre las dos cifras`
+    : "**—**\nNo se pudo medir";
+
   return {
-    title: "📊 FFL · Tráfico de ayer",
-    description: `**${dateLabel}** · Web Analytics (sin adblock) + contador en servidor`,
+    title: "📊 Visitas de la web · ayer",
+    description:
+      `**${dateLabel}**\n` +
+      "Un resumen fácil: el **total** son todas las páginas que se abrieron (lo cuenta nuestro servidor). " +
+      "**Sin bloqueador** son las que ve Cloudflare, que solo detecta a quien no usa bloqueador de anuncios.",
     color: 0x14b8a6,
     fields: [
-      { name: "👥 Visitas", value: `**${formatInt(stats.day.visits)}**\n${deltaText(stats)}`, inline: true },
-      { name: "📄 Páginas vistas", value: `**${formatInt(stats.day.pageviews)}**\n${perVisit} por visita · sin adblock`, inline: true },
-      { name: "🛡️ Adblock (est.)", value: adblockValue, inline: true },
-      { name: "🔗 Páginas más vistas", value: pages || "—", inline: false },
-      { name: "🌍 Países", value: countries || "—", inline: true },
-      { name: "↗️ Referencias", value: referrers || "Directo / sin referencia", inline: true },
+      { name: "👀 Páginas vistas en total", value: totalValue, inline: true },
+      { name: "✅ Sin bloqueador de anuncios", value: withoutValue, inline: true },
+      { name: "🚫 Con bloqueador (aprox.)", value: withValue, inline: true },
+      { name: "🔥 Páginas más visitadas", value: pages || "Sin detalle", inline: false },
+      { name: "🌍 Países desde donde entran", value: countries || "Sin detalle", inline: true },
+      { name: "↪️ De dónde llegan", value: referrers || "Entran directamente (sin web de origen)", inline: true },
     ],
-    footer: { text: `Cloudflare Web Analytics + contador servidor · ${host}` },
+    footer: { text: "Futsal Fusion League · resumen diario de la web" },
   };
 }
 
@@ -231,7 +268,7 @@ export async function postToDiscord(webhookUrl, payload, fetchImpl = fetch) {
 async function fetchServerPageviews({ env, day, fetchImpl = fetch, log = () => {} }) {
   const secret = String(env.STATS_SECRET || env.GW_SECRET || "").trim();
   if (!secret) {
-    log("ffl-stats: no GW_SECRET/STATS_SECRET, server count skipped");
+    log(`ffl-stats: no GW_SECRET/STATS_SECRET, server count for ${day} skipped`);
     return null;
   }
   let url;
@@ -245,14 +282,14 @@ async function fetchServerPageviews({ env, day, fetchImpl = fetch, log = () => {
   try {
     const res = await fetchImpl(url.toString(), { headers: { Authorization: `Bearer ${secret}` } });
     if (!res.ok) {
-      log(`ffl-stats: server count HTTP ${res.status}`);
+      log(`ffl-stats: server count for ${day} HTTP ${res.status}`);
       return null;
     }
     const data = await res.json();
     const n = Number(data?.pageviews);
     return Number.isFinite(n) && n >= 0 ? n : null;
   } catch (err) {
-    log(`ffl-stats: server count failed: ${String(err?.message || err).slice(0, 120)}`);
+    log(`ffl-stats: server count for ${day} failed: ${String(err?.message || err).slice(0, 120)}`);
     return null;
   }
 }
@@ -265,6 +302,7 @@ export async function runStats({ env, nowMs = Date.now(), fetchImpl = fetch, log
   if (!webhook) throw new Error("Missing DISCORD_STATS_WEBHOOK env var (check site env vars + redeploy)");
   if (!accountId) throw new Error("Missing CF_ACCOUNT_ID env var (check site env vars + redeploy)");
   if (!token) throw new Error("Missing CF_ANALYTICS_TOKEN env var (Account Analytics: Read)");
+
   const { day, prev } = statsDates(nowMs);
   const query = buildStatsQuery({ accountTag: accountId, siteTag, day, prev });
   const res = await fetchImpl(GRAPHQL_URL, {
@@ -277,11 +315,18 @@ export async function runStats({ env, nowMs = Date.now(), fetchImpl = fetch, log
     throw new Error(`Cloudflare GraphQL HTTP ${res.status}: ${text.slice(0, 200)}`);
   }
   const stats = parseStatsResponse(await res.json());
-  const serverPageviews = await fetchServerPageviews({ env, day, fetchImpl, log });
-  const embed = buildStatsEmbed(stats, { day, host: SITE_HOST, serverPageviews });
+  const [serverPageviews, prevServerPageviews] = await Promise.all([
+    fetchServerPageviews({ env, day, fetchImpl, log }),
+    fetchServerPageviews({ env, day: prev, fetchImpl, log }),
+  ]);
+  const embed = buildStatsEmbed(stats, { day, host: SITE_HOST, serverPageviews, prevServerPageviews });
   const discordStatus = await postToDiscord(webhook, buildDiscordPayload(embed), fetchImpl);
+  const withAdblock =
+    typeof serverPageviews === "number" ? Math.max(0, serverPageviews - Math.min(stats.day.pageviews, serverPageviews)) : null;
   log(
-    `ffl-stats ${day}: visits=${stats.day.visits} pageviews=${stats.day.pageviews} server=${serverPageviews ?? "n/a"} discord=${discordStatus}`
+    `ffl-stats ${day}: total=${serverPageviews ?? "n/a"} sin_bloqueador=${stats.day.pageviews} con_bloqueador=${
+      withAdblock ?? "n/a"
+    } discord=${discordStatus}`
   );
   return {
     ok: true,
@@ -289,7 +334,7 @@ export async function runStats({ env, nowMs = Date.now(), fetchImpl = fetch, log
     visits: stats.day.visits,
     pageviews: stats.day.pageviews,
     serverPageviews,
-    prevVisits: stats.prev.visits,
+    prevServerPageviews,
     discordStatus,
   };
 }

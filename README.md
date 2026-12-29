@@ -72,11 +72,14 @@ It also shows the **server-side page view counter** from the site
 (`/api/stats/daily`, D1 database `ffl-pageviews` with binding `PAGEVIEWS`,
 written by `ffl-full/functions/_middleware.ts` on every HTML request). That
 counter runs on the server, so it includes visitors whose adblocker blocks
-the Web Analytics beacon. The embed shows Web Analytics pageviews ("sin
-adblock"), the server total and the estimated adblock share
-(`servidor − Web Analytics`). The endpoint is protected with the
-`GW_SECRET` already shared by both projects; optional `STATS_SECRET`
-overrides it and `STATS_URL` overrides the endpoint.
+the Web Analytics beacon. The embed is written in plain language and shows:
+total page views (server counter, includes everyone), page views without an
+adblocker (what Cloudflare sees), and the estimated adblock difference
+(`servidor − Web Analytics`), plus top pages, countries and referrers. It
+reads both yesterday and the day before from the counter so the comparison
+is consistent. The endpoint is protected with the `GW_SECRET` already shared
+by both projects; optional `STATS_SECRET` overrides it and `STATS_URL`
+overrides the endpoint.
 
 Prerequisite: Web Analytics enabled on the Pages project
 `futsalfusionleague` (Workers & Pages → project → Metrics → Enable under
@@ -112,11 +115,12 @@ node tests/test-stats.mjs
 - `test-refresh.mjs`: 29 checks — fixtures build (mixed ObjectId/numeric
   ids), deterministic output, idempotent skip, change detection, hook
   gating/debounce/daily cap, tierlists fallback name, timeout guard.
-- `test-stats.mjs`: 52 checks — UTC dates, GraphQL query building and input
-  validation, response parsing, Discord embed formatting (incl. server
-  counter / adblock share), `runStats` with a fake fetch (three calls: Cloudflare
-  GraphQL, server counter endpoint, Discord webhook; auth, fallbacks, webhook
-  validation, error handling).
+- `test-stats.mjs`: 56 checks — UTC dates, GraphQL query building and input
+  validation, response parsing, simplified Discord embed formatting (total /
+  without adblock / with adblock, countries, referrers), `runStats` with a
+  fake fetch (four calls: Cloudflare GraphQL, counter for yesterday, counter
+  for the day before, Discord webhook; auth, fallbacks, webhook validation,
+  error handling).
 
 ## Notes
 - Atlas needs NO changes (no Data API — it was sunset by MongoDB in 2025;
